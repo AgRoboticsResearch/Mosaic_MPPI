@@ -10,6 +10,7 @@ A standalone Model Predictive Path Integral (MPPI) controller with DUNE (Deep Un
 - 📊 **Rich Info Interface**: Returns collision warnings, arrival status, and diagnostic metrics
 - 📦 **Portable Checkpoints**: Pre-trained DUNE models bundled within package
 - 🔧 **Flexible Robot Shapes**: Supports single polygon or mosaic multi-polygon robots
+- 🛣️ **Reference Path Tracking**: Optional trajectory tracking with line, Dubins, or Reeds-Shepp paths
 
 ## Package Structure
 
@@ -134,7 +135,14 @@ mppi = MPPIHandler(
 mppi.set_pan(pan)
 mppi.update_goal([40.0, 12.0, 0.0, 0.0])  # [x, y, yaw, v_goal]
 
-# 5. Control loop
+# 5. (Optional) Enable reference path tracking
+mppi.set_reference_path(
+    start=[10.0, 42.0, -1.57],
+    goal=[40.0, 12.0, 0.0],
+    curve_style="line"  # or "dubins", "reeds_shepp"
+)
+
+# 6. Control loop
 state = torch.tensor([[10.0], [42.0], [-1.57], [0.0], [0.0]])  # (5, 1)
 obs_points = torch.randn(2, 100)  # (2, N) obstacle points in global frame
 
@@ -189,6 +197,18 @@ MPPIHandler(
 **`update_goal(goal)`**
 - **Args:** `goal` - array-like `[x, y, yaw]` or `[x, y, yaw, v_goal]`
 - Updates the goal state for trajectory optimization
+
+**`set_reference_path(start, goal, curve_style="line")`**
+- **Args:**
+  - `start`: array-like `[x, y, yaw]` - starting pose
+  - `goal`: array-like `[x, y, yaw]` - goal pose
+  - `curve_style`: str - `"line"`, `"dubins"`, or `"reeds_shepp"`
+- Enables reference path tracking cost (similar to NRMP's C0_cost)
+- Automatically updates the MPPI goal to match the reference path endpoint
+- The reference trajectory is visualized as a blue line in IR-Sim examples
+
+**`disable_reference_path()`**
+- Disables reference path tracking cost
 
 **`get_trajectory()`**
 - **Returns:** np.ndarray of shape `(receding, 3)` - optimized trajectory `[x, y, yaw]`
@@ -253,6 +273,12 @@ time_print: True
 collision_threshold: 0.1        # Min distance to stop (meters)
 arrival_position_threshold: 0.2 # Position tolerance for arrival (meters)
 arrival_yaw_threshold: 0.1      # Yaw tolerance for arrival (radians)
+
+# Reference path tracking
+reference_path:
+  enabled: True                 # Enable reference path tracking cost
+  path_type: 'line'             # 'line', 'dubins', or 'reeds_shepp'
+  weight: 0.5                   # Weight for reference trajectory tracking
 
 # MPPI controller parameters
 mppi:
@@ -360,6 +386,46 @@ while not info['arrive']:
     apply_control(action)
 ```
 
+### 4. Reference Path Tracking
+
+```python
+# Enable reference path from start to goal
+mppi.set_reference_path(
+    start=[0.0, 0.0, 0.0],
+    goal=[10.0, 10.0, np.pi/2],
+    curve_style="dubins"  # Smooth Dubins path
+)
+
+# The MPPI cost now includes trajectory tracking:
+# - Position error: (x, y) deviation from reference
+# - Heading error: yaw deviation from reference path
+# - Adjustable weights via hyperparameters["q_s"]
+
+while True:
+    action, info = mppi.command(state, obs_points)
+    
+    # Reference path automatically updates as robot progresses
+    # Visualized as blue line in IR-Sim
+    
+    if info['arrive']:
+        break
+    
+    apply_control(action)
+```
+
+**Adjusting Reference Tracking Weights:**
+
+```python
+# Emphasize position tracking (x, y) over heading
+mppi.hyperparameters["q_s"] = torch.tensor([2.0, 2.0, 0.5], device=device)
+
+# Emphasize heading tracking
+mppi.hyperparameters["q_s"] = torch.tensor([1.0, 1.0, 3.0], device=device)
+
+# Balance all three (default)
+mppi.hyperparameters["q_s"] = torch.tensor([1.0, 1.0, 1.0], device=device)
+```
+
 ## Running Examples
 
 ### IR-Sim Example
@@ -372,12 +438,23 @@ python mppi_tractor_irsim.py
 **Expected output:**
 ```
 ✓ Using MPS (Apple Silicon GPU) for acceleration
+✓ Reference path enabled: dubins path from [10.0, 42.0] to [40.0, 12.0]
+  Reference path generated: 288 waypoints
+  Updated MPPI goal to reference path end: (40.00, 12.00, 0.00)
 Step 0: pos=(10.00, 42.00) v=0.00 action=[...] dist=32.14 min_d=3.45 | obs=85 mppi_time=45.2ms
+  Rollout end distances to ref path: mean=1.234m, min=0.456m, max=2.567m (path_idx=15/288)
 Step 20: pos=(10.15, 40.32) v=1.22 action=[...] dist=30.45 min_d=2.87 | obs=92 mppi_time=42.8ms
 ...
 ✓ MPPI arrived at step 180: pos_dist=0.18m, yaw_err=0.05rad
 Average MPPI command time: 43.1 ms
 ```
+
+**Visualization:**
+- **Black dashed line**: Reference path (initial plan)
+- **Blue line**: Reference trajectory (current horizon window)
+- **Red line**: Optimal MPPI trajectory (best rollout)
+- **Cyan lines**: All sampled trajectories (exploration)
+- **Red points**: Obstacle points from LiDAR
 
 **Command-line options:**
 ```bash
