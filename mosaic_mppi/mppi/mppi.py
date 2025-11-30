@@ -1,0 +1,485 @@
+# Copy of original MPPI core implementation
+# Source: neupan/pytorch_mppi/mppi.py (unaltered logic)
+
+import logging
+import time
+import typing
+
+import torch
+from torch.distributions.multivariate_normal import MultivariateNormal
+from arm_pytorch_utilities import handle_batch_input
+from functorch import vmap
+
+logger = logging.getLogger(__name__)
+
+
+def _ensure_non_zero(cost, beta, factor):
+    return torch.exp(-factor * (cost - beta))
+
+
+class SpecificActionSampler:
+    def __init__(self):
+        self.start_idx = 0
+        self.end_idx = 0
+        self.slice = slice(0, 0)
+
+    def sample_trajectories(self, state, info):
+        raise NotImplementedError
+
+    def specific_dynamics(self, next_state, state, action, t):
+        """Handle dynamics in a specific way for the specific action sampler; defaults to using default dynamics"""
+        return next_state
+
+    def register_sample_start_end(self, start_idx, end_idx):
+        self.start_idx = start_idx
+        self.end_idx = end_idx
+        self.slice = slice(start_idx, end_idx)
+
+
+class MPPI():
+    """
+    Model Predictive Path Integral control
+    Batch sampling implementation for efficiency.
+    """
+
+    def __init__(self, dynamics, running_cost, nx, noise_sigma, num_samples=100, horizon=15, device="cpu",
+                 terminal_state_cost=None,
+                 lambda_=1.,
+                 noise_mu=None,
+                 u_min=None,
+                 u_max=None,
+                 u_init=None,
+                 U_init=None,
+                 u_scale=1,
+                 u_per_command=1,
+                 step_dependent_dynamics=False,
+                 rollout_samples=1,
+                 rollout_var_cost=0,
+                 rollout_var_discount=0.95,
+                 sample_null_action=False,
+                 specific_action_sampler: typing.Optional[SpecificActionSampler] = None,
+                 noise_abs_cost=False):
+        self.d = device
+        self.dtype = noise_sigma.dtype
+        self.K = num_samples
+        self.T = horizon
+        self.nx = nx
+        self.nu = 1 if len(noise_sigma.shape) == 0 else noise_sigma.shape[0]
+        self.lambda_ = lambda_
+
+        if noise_mu is None:
+            noise_mu = torch.zeros(self.nu, dtype=self.dtype)
+
+        if u_init is None:
+            u_init = torch.zeros_like(noise_mu)
+
+        if self.nu == 1:
+            noise_mu = noise_mu.view(-1)
+            noise_sigma = noise_sigma.view(-1, 1)
+
+        self.u_min = u_min
+        self.u_max = u_max
+        self.u_scale = u_scale
+        self.u_per_command = u_per_command
+        if self.u_max is not None and self.u_min is None:
+            if not torch.is_tensor(self.u_max):
+                self.u_max = torch.tensor(self.u_max)
+            self.u_min = -self.u_max
+        if self.u_min is not None and self.u_max is None:
+            if not torch.is_tensor(self.u_min):
+                self.u_min = torch.tensor(self.u_min)
+            self.u_max = -self.u_min
+        if self.u_min is not None:
+            self.u_min = self.u_min.to(device=self.d)
+            self.u_max = self.u_max.to(device=self.d)
+
+        self.noise_mu = noise_mu.to(self.d)
+        # Allow passing a 1D variance vector; promote to diagonal covariance matrix
+        if noise_sigma.ndim == 1:
+            noise_sigma = torch.diag(noise_sigma)
+        self.noise_sigma = noise_sigma.to(self.d)
+        self.noise_sigma_inv = torch.inverse(self.noise_sigma)
+        self.noise_dist = MultivariateNormal(self.noise_mu, covariance_matrix=self.noise_sigma)
+        self.U = U_init
+        self.u_init = u_init.to(self.d)
+
+        if self.U is None:
+            self.U = self.noise_dist.sample((self.T,))
+
+        self.step_dependency = step_dependent_dynamics
+        self.F = dynamics
+        self.running_cost = running_cost
+        self.terminal_state_cost = terminal_state_cost
+        self.sample_null_action = sample_null_action
+        self.specific_action_sampler = specific_action_sampler
+        self.noise_abs_cost = noise_abs_cost
+        self.state = None
+        self.info = None
+
+        self.M = rollout_samples
+        self.rollout_var_cost = rollout_var_cost
+        self.rollout_var_discount = rollout_var_discount
+
+        self.cost_total = None
+        self.cost_total_non_zero = None
+        self.omega = None
+        self.states = None
+        self.actions = None
+
+    def get_params(self):
+        return f"K={self.K} T={self.T} M={self.M} lambda={self.lambda_} noise_mu={self.noise_mu.cpu().numpy()} noise_sigma={self.noise_sigma.cpu().numpy()}".replace("\n", ",")
+
+    @handle_batch_input(n=2)
+    def _dynamics(self, state, u, t):
+        return self.F(state, u, t) if self.step_dependency else self.F(state, u)
+
+    def _running_cost(self, state, u, t):
+        return self.running_cost(state, u, t) if self.step_dependency else self.running_cost(state, u)
+
+    def get_action_sequence(self):
+        return self.U
+
+    def shift_nominal_trajectory(self):
+        self.U = torch.roll(self.U, -1, dims=0)
+        self.U[-1] = self.u_init
+
+    def command(self, state, shift_nominal_trajectory=True, info=None):
+        self.info = info
+        if shift_nominal_trajectory:
+            self.shift_nominal_trajectory()
+        return self._command(state)
+
+    def _compute_weighting(self, cost_total):
+        beta = torch.min(cost_total)
+        self.cost_total_non_zero = _ensure_non_zero(cost_total, beta, 1 / self.lambda_)
+        eta = torch.sum(self.cost_total_non_zero)
+        self.omega = (1. / eta) * self.cost_total_non_zero
+        return self.omega
+
+    def _command(self, state):
+        if not torch.is_tensor(state):
+            state = torch.tensor(state)
+        self.state = state.to(dtype=self.dtype, device=self.d)
+        cost_total = self._compute_total_cost_batch()
+        self._compute_weighting(cost_total)
+        perturbations = torch.sum(self.omega.view(-1, 1, 1) * self.noise, dim=0)
+        self.U = self.U + perturbations
+        action = self.get_action_sequence()[:self.u_per_command]
+        if self.u_per_command == 1:
+            action = action[0]
+        return action
+
+    def change_horizon(self, horizon):
+        if horizon < self.U.shape[0]:
+            self.U = self.U[:horizon]
+        elif horizon > self.U.shape[0]:
+            self.U = torch.cat((self.U, self.u_init.repeat(horizon - self.U.shape[0], 1)))
+        self.T = horizon
+
+    def reset(self):
+        self.U = self.noise_dist.sample((self.T,))
+
+    def _compute_rollout_costs(self, perturbed_actions):
+        K, T, nu = perturbed_actions.shape
+        assert nu == self.nu
+        cost_total = torch.zeros(K, device=self.d, dtype=self.dtype)
+        cost_samples = cost_total.repeat(self.M, 1)
+        cost_var = torch.zeros_like(cost_total)
+
+        if self.state.shape == (K, self.nx):
+            state = self.state
+        else:
+            state = self.state.view(1, -1).repeat(K, 1)
+        state = state.repeat(self.M, 1, 1)
+
+        states = []
+        actions = []
+        for t in range(T):
+            u = self.u_scale * perturbed_actions[:, t].repeat(self.M, 1, 1)
+            next_state = self._dynamics(state, u, t)
+            next_state = self._sample_specific_dynamics(next_state, state, u, t)
+            state = next_state
+            states.append(state)
+            actions.append(u)
+
+        actions = torch.stack(actions, dim=-2)
+        states = torch.stack(states, dim=-2)
+        t = torch.arange(T, dtype=self.dtype, device=self.d)
+        c = self._running_cost(states, actions, t)
+        cost_samples = c.sum(dim=-1)
+        if self.M > 1:
+            var_t = c.var(dim=0, unbiased=True)
+            discounts = (self.rollout_var_discount ** torch.arange(T, device=self.d)).view(1, T)
+            cost_var = (var_t * discounts).sum(dim=1)
+        if self.terminal_state_cost:
+            c = self.terminal_state_cost(states, actions)
+            cost_samples = cost_samples + c
+        cost_total = cost_total + cost_samples.mean(dim=0)
+        cost_total = cost_total + cost_var * self.rollout_var_cost
+        return cost_total, states, actions
+
+    def _compute_perturbed_action_and_noise(self):
+        noise = self.noise_dist.rsample((self.K, self.T))
+        perturbed_action = self.U + noise
+        perturbed_action = self._sample_specific_actions(perturbed_action)
+        self.perturbed_action = self._bound_action(perturbed_action)
+        self.noise = self.perturbed_action - self.U
+
+    def _sample_specific_actions(self, perturbed_action):
+        i = 0
+        if self.sample_null_action:
+            perturbed_action[i] = 0
+            i += 1
+        if self.specific_action_sampler is not None:
+            actions = self.specific_action_sampler.sample_trajectories(self.state, self.info)
+            actions = actions.reshape(-1, self.T, self.nu)
+            perturbed_action[i:i + actions.shape[0]] = actions
+            self.specific_action_sampler.register_sample_start_end(i, i + actions.shape[0])
+            i += actions.shape[0]
+        return perturbed_action
+
+    def _sample_specific_dynamics(self, next_state, state, u, t):
+        if self.specific_action_sampler is not None:
+            next_state = self.specific_action_sampler.specific_dynamics(next_state, state, u, t)
+        return next_state
+
+    def _compute_total_cost_batch(self):
+        self._compute_perturbed_action_and_noise()
+        if self.noise_abs_cost:
+            action_cost = self.lambda_ * torch.abs(self.noise) @ self.noise_sigma_inv
+        else:
+            action_cost = self.lambda_ * self.noise @ self.noise_sigma_inv
+        rollout_cost, self.states, actions = self._compute_rollout_costs(self.perturbed_action)
+        self.actions = actions / self.u_scale
+        perturbation_cost = torch.sum(self.U * action_cost, dim=(1, 2))
+        self.cost_total = rollout_cost + perturbation_cost
+        return self.cost_total
+
+    def _bound_action(self, action):
+        if self.u_max is not None:
+            return torch.max(torch.min(action, self.u_max), self.u_min)
+        return action
+
+    def _slice_control(self, t):
+        return slice(t * self.nu, (t + 1) * self.nu)
+
+    def get_rollouts(self, state, num_rollouts=1, U=None):
+        state = state.view(-1, self.nx)
+        if state.size(0) == 1:
+            state = state.repeat(num_rollouts, 1)
+        if U is None:
+            U = self.get_action_sequence()
+        T = U.shape[0]
+        states = torch.zeros((num_rollouts, T + 1, self.nx), dtype=U.dtype, device=U.device)
+        states[:, 0] = state
+        for t in range(T):
+            next_state = self._dynamics(states[:, t].view(num_rollouts, -1),
+                                        self.u_scale * U[t].tile(num_rollouts, 1), t)
+            states[:, t + 1] = next_state[:, :self.nx]
+        return states[:, 1:]
+
+
+class SMPPI(MPPI):
+    def __init__(self, *args, w_action_seq_cost=1., delta_t=1., U_init=None, action_min=None, action_max=None,
+                 **kwargs):
+        self.w_action_seq_cost = w_action_seq_cost
+        self.delta_t = delta_t
+        super().__init__(*args, U_init=U_init, **kwargs)
+        self.action_min = action_min
+        self.action_max = action_max
+        if self.action_min is not None and self.action_max is None:
+            if not torch.is_tensor(self.action_min):
+                self.action_min = torch.tensor(self.action_min)
+            self.action_max = -self.action_min
+        if self.action_max is not None and self.action_min is None:
+            if not torch.is_tensor(self.action_max):
+                self.action_max = torch.tensor(self.action_max)
+            self.action_min = -self.action_max
+        if self.action_min is not None:
+            self.action_min = self.action_min.to(device=self.d)
+            self.action_max = self.action_max.to(device=self.d)
+        if U_init is None:
+            self.action_sequence = torch.zeros_like(self.U)
+        else:
+            self.action_sequence = U_init
+        self.U = torch.zeros_like(self.U)
+
+    def get_params(self):
+        return f"{super().get_params()} w={self.w_action_seq_cost} t={self.delta_t}"
+
+    def shift_nominal_trajectory(self):
+        self.U = torch.roll(self.U, -1, dims=0)
+        self.U[-1] = self.u_init
+        self.action_sequence = torch.roll(self.action_sequence, -1, dims=0)
+        self.action_sequence[-1] = self.action_sequence[-2]
+
+    def get_action_sequence(self):
+        return self.action_sequence
+
+    def reset(self):
+        self.U = torch.zeros_like(self.U)
+        self.action_sequence = torch.zeros_like(self.U)
+
+    def change_horizon(self, horizon):
+        if horizon < self.U.shape[0]:
+            self.U = self.U[:horizon]
+            self.action_sequence = self.action_sequence[:horizon]
+        elif horizon > self.U.shape[0]:
+            extend_for = horizon - self.U.shape[0]
+            self.U = torch.cat((self.U, self.u_init.repeat(extend_for, 1)))
+            self.action_sequence = torch.cat((self.action_sequence, self.action_sequence[-1].repeat(extend_for, 1)))
+        self.T = horizon
+
+    def _bound_d_action(self, control):
+        if self.u_max is not None:
+            return torch.max(torch.min(control, self.u_max), self.u_min)
+        return control
+
+    def _bound_action(self, action):
+        if self.action_max is not None:
+            return torch.max(torch.min(action, self.action_max), self.action_min)
+        return action
+
+    def _command(self, state):
+        if not torch.is_tensor(state):
+            state = torch.tensor(state)
+        self.state = state.to(dtype=self.dtype, device=self.d)
+        cost_total = self._compute_total_cost_batch()
+        self._compute_weighting(cost_total)
+        perturbations = torch.sum(self.omega.view(-1, 1, 1) * self.noise, dim=0)
+        self.U = self.U + perturbations
+        self.action_sequence += self.U * self.delta_t
+        action = self.get_action_sequence()[:self.u_per_command]
+        if self.u_per_command == 1:
+            action = action[0]
+        return action
+
+    def _compute_perturbed_action_and_noise(self):
+        noise = self.noise_dist.rsample((self.K, self.T))
+        perturbed_control = self.U + noise
+        self.perturbed_control = self._bound_d_action(perturbed_control)
+        self.perturbed_action = self.action_sequence + perturbed_control * self.delta_t
+        self.perturbed_action = self._sample_specific_actions(self.perturbed_action)
+        self.perturbed_action = self._bound_action(self.perturbed_action)
+        self.noise = (self.perturbed_action - self.action_sequence) / self.delta_t - self.U
+
+    def _compute_total_cost_batch(self):
+        self._compute_perturbed_action_and_noise()
+        if self.noise_abs_cost:
+            action_cost = self.lambda_ * torch.abs(self.noise) @ self.noise_sigma_inv
+        else:
+            action_cost = self.lambda_ * self.noise @ self.noise_sigma_inv
+        action_diff = self.u_scale * torch.diff(self.perturbed_action, dim=-2)
+        action_smoothness_cost = torch.sum(torch.square(action_diff), dim=(1, 2))
+        action_smoothness_cost *= self.w_action_seq_cost
+        rollout_cost, self.states, actions = self._compute_rollout_costs(self.perturbed_action)
+        self.actions = actions / self.u_scale
+        perturbation_cost = torch.sum(self.U * action_cost, dim=(1, 2))
+        self.cost_total = rollout_cost + perturbation_cost + action_smoothness_cost
+        return self.cost_total
+
+
+class TimeKernel:
+    def __call__(self, t, tk):
+        raise NotImplementedError
+
+
+class RBFKernel(TimeKernel):
+    def __init__(self, sigma=1):
+        self.sigma = sigma
+    def __repr__(self):
+        return f"RBFKernel(sigma={self.sigma})"
+    def __call__(self, t, tk):
+        d = torch.sum((t[:, None] - tk) ** 2, dim=-1)
+        k = torch.exp(-d / (1e-8 + 2 * self.sigma ** 2))
+        return k
+
+
+class KMPPI(MPPI):
+    def __init__(self, *args, num_support_pts=None, kernel: TimeKernel = RBFKernel(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.num_support_pts = num_support_pts or self.T // 2
+        self.theta = torch.zeros((self.num_support_pts, self.nu), dtype=self.dtype, device=self.d)
+        self.Tk = None
+        self.Hs = None
+        self.interpolation_kernel = kernel
+        self.intp_krnl = None
+        self.prepare_vmap_interpolation()
+
+    def get_params(self):
+        return f"{super().get_params()} num_support_pts={self.num_support_pts} kernel={self.interpolation_kernel}"
+
+    def reset(self):
+        super().reset()
+        self.theta.zero_()
+
+    def shift_nominal_trajectory(self):
+        super().shift_nominal_trajectory()
+        self.theta, _ = self.do_kernel_interpolation(self.Tk[0] + 1, self.Tk[0], self.theta)
+
+    def do_kernel_interpolation(self, t, tk, c):
+        K = self.interpolation_kernel(t.unsqueeze(-1), tk.unsqueeze(-1))
+        Ktktk = self.interpolation_kernel(tk.unsqueeze(-1), tk.unsqueeze(-1))
+        KK = torch.linalg.solve(Ktktk, K, left=False)
+        return torch.matmul(KK, c), K
+
+    def prepare_vmap_interpolation(self):
+        self.Tk = torch.linspace(0, self.T - 1, int(self.num_support_pts), device=self.d, dtype=self.dtype).unsqueeze(\
+            0).repeat(self.K, 1)
+        self.Hs = torch.linspace(0, self.T - 1, int(self.T), device=self.d, dtype=self.dtype).unsqueeze(0).repeat(\
+            self.K, 1)
+        self.intp_krnl = vmap(self.do_kernel_interpolation)
+
+    def deparameterize_to_trajectory_single(self, theta):
+        return self.do_kernel_interpolation(self.Hs[0], self.Tk[0], theta)
+
+    def deparameterize_to_trajectory_batch(self, theta):
+        assert theta.shape == (self.K, self.num_support_pts, self.nu)
+        return self.intp_krnl(self.Hs, self.Tk, theta)
+
+    def _compute_perturbed_action_and_noise(self):
+        noise = self.noise_dist.rsample((self.K, self.num_support_pts))
+        perturbed_control_pts = self.theta + noise
+        perturbed_control_pts = self._bound_action(perturbed_control_pts)
+        self.noise_theta = perturbed_control_pts - self.theta
+        perturbed_action, _ = self.deparameterize_to_trajectory_batch(perturbed_control_pts)
+        perturbed_action = self._sample_specific_actions(perturbed_action)
+        self.perturbed_action = self._bound_action(perturbed_action)
+        self.noise = self.perturbed_action - self.U
+
+    def _command(self, state):
+        if not torch.is_tensor(state):
+            state = torch.tensor(state)
+        self.state = state.to(dtype=self.dtype, device=self.d)
+        cost_total = self._compute_total_cost_batch()
+        self._compute_weighting(cost_total)
+        perturbations = torch.sum(self.omega.view(-1, 1, 1) * self.noise_theta, dim=0)
+        self.theta = self.theta + perturbations
+        self.U, _ = self.deparameterize_to_trajectory_single(self.theta)
+        action = self.get_action_sequence()[:self.u_per_command]
+        if self.u_per_command == 1:
+            action = action[0]
+        return action
+
+
+def run_mppi(mppi, env, retrain_dynamics, retrain_after_iter=50, iter=1000, render=True):
+    dataset = torch.zeros((retrain_after_iter, mppi.nx + mppi.nu), dtype=mppi.U.dtype, device=mppi.d)
+    total_reward = 0
+    for i in range(iter):
+        state = env.unwrapped.state.copy()
+        command_start = time.perf_counter()
+        action = mppi.command(state)
+        elapsed = time.perf_counter() - command_start
+        res = env.step(action.cpu().numpy())
+        s, r = res[0], res[1]
+        total_reward += r
+        logger.debug("action taken: %.4f cost received: %.4f time taken: %.5fs", action, -r, elapsed)
+        if render:
+            env.render()
+        di = i % retrain_after_iter
+        if di == 0 and i > 0:
+            retrain_dynamics(dataset)
+            dataset.zero_()
+        dataset[di, :mppi.nx] = torch.tensor(state, dtype=mppi.U.dtype)
+        dataset[di, mppi.nx:] = action
+    return total_reward, dataset
