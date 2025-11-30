@@ -7,6 +7,7 @@ import numpy as np
 from mosaic_mppi.mppi.mppi import MPPI
 from mosaic_mppi.pan.pan_lite import PanLite
 from mosaic_mppi.utils import downsample_decimation
+from mosaic_mppi.path.reference_path import ReferencePath
 
 
 @dataclass
@@ -16,8 +17,10 @@ class RobotParams:
     dt: float = 0.1
 
     L: Optional[float] = 1.6
+    wheelbase: Optional[float] = 1.6  # Alias for L (used by ReferencePath)
     max_u: torch.Tensor = torch.tensor([1.0, 1.0])
     max_du: torch.Tensor = torch.tensor([1.0, 1.0])
+    max_speed: Optional[torch.Tensor] = None  # For ReferencePath compatibility
 
     is_multipolygon: bool = False
     num_of_polygons: int = 1
@@ -90,8 +93,10 @@ class MPPIHandler:
             nx=5,
             dt=step_time,
             L=robot.wheelbase,
+            wheelbase=robot.wheelbase,
             max_u=torch.as_tensor(robot.max_speed, dtype=self.dtype, device=self.device),
             max_du=torch.as_tensor(robot.max_accel, dtype=self.dtype, device=self.device),
+            max_speed=torch.as_tensor(robot.max_speed, dtype=self.dtype, device=self.device),
             is_multipolygon=robot.is_mosaic,
             num_of_polygons=robot.num_of_polygons,
             is_mosaic=robot.is_mosaic,
@@ -109,6 +114,10 @@ class MPPIHandler:
         self.pan: Optional[PanLite] = None
         self.obs_points = None
         self.mppi_obs_points = None
+        
+        # Reference path for trajectory tracking (from neupan)
+        self.ref_path: Optional[ReferencePath] = None
+        self.use_ref_path = False
 
         # MPPI controller
         self.state = None
@@ -121,10 +130,42 @@ class MPPIHandler:
             "yaw_tol": 0.1,
             "d_safe": 2.0,
             "beta": 1.0,
+            "w_ref_traj": 0.5,  # Weight for reference trajectory tracking
+            "q_s": torch.tensor([1.0, 1.0, 0.5], dtype=dtype, device=device),  # State tracking weights
         }
 
     def set_pan(self, pan: PanLite):
         self.pan = pan
+    
+    def set_reference_path(
+        self,
+        start: Union[np.ndarray, list],
+        goal: Union[np.ndarray, list],
+        curve_style: str = "line"
+    ):
+        """
+        Set reference path for trajectory tracking cost (NRMP interface).
+        
+        Args:
+            start: [x, y, yaw] starting pose
+            goal: [x, y, yaw] goal pose  
+            curve_style: "line", "dubins", "reeds_shepp"
+        """
+        if self.ref_path is None:
+            self.ref_path = ReferencePath(
+                receding=self.receding,
+                step_time=self.dt,
+                ref_speed=float(self.ref_speed),
+                robot=self.robot_params,
+                curve_style=curve_style,
+            )
+        
+        self.ref_path.set_path_from_points(start, goal)
+        self.use_ref_path = True
+    
+    def disable_reference_path(self):
+        """Disable reference path tracking."""
+        self.use_ref_path = False
 
     def update_goal(self, goal: Union[torch.Tensor, list, np.ndarray]):
         if isinstance(goal, list):
@@ -136,9 +177,9 @@ class MPPIHandler:
         else:
             raise ValueError(f"Goal must be a list, numpy array, or torch tensor")
 
-        # Keep goal as 2D tensor (N, M) for consistency with original neupan
-        if self.goal.ndim == 1:
-            self.goal = self.goal.unsqueeze(0)
+        # Ensure goal is (3, 1) shape for consistency
+        self.goal = self.goal.flatten()[:3]  # Get first 3 elements as 1D
+        self.goal = self.goal.unsqueeze(1)  # Convert to (3, 1)
 
     def ackermann_model(self, state: torch.Tensor, action: torch.Tensor, params: RobotParams):
         if state.ndim == 1:
@@ -228,6 +269,43 @@ class MPPIHandler:
 
         ref_speed_cost = (1.0 - gate) * (state[..., 3] - self.ref_speed) ** 2 * inv_v2
 
+        # Reference trajectory tracking cost (NRMP interface: C0_cost)
+        ref_traj_cost = torch.zeros_like(control_cost)
+        if self.use_ref_path and self.ref_path is not None:
+            # Use first sample's first timestep as current state for reference generation
+            current_state = self.state  # (5, 1) or (5,)
+            
+            # Generate placeholder velocity for reference trajectory
+            # Using average velocity from rollouts
+            avg_vel = state[:, :, :, 3:5].mean(dim=(0, 1)).T  # (2, T)
+            avg_vel_np = avg_vel.cpu().numpy()
+            
+            # Get reference using NRMP interface
+            nom_s, nom_u, ref_s, ref_us = self.ref_path.generate_nom_ref_state(
+                current_state.cpu().numpy() if isinstance(current_state, torch.Tensor) else current_state,
+                avg_vel_np,
+                float(self.ref_speed)
+            )
+            # nom_s: (3, T+1), ref_s: (3, T+1), ref_us: (T,)
+            
+            # Convert to tensors
+            ref_s_torch = torch.from_numpy(ref_s).float().to(self.device)  # (3, T+1)
+            
+            # Use ref_s[:, 1:] to match timesteps (skip initial state)
+            ref_traj = ref_s_torch[:, 1:].T  # (T, 3)
+            ref_traj = ref_traj.view(1, 1, T, 3)  # Broadcast to (1, 1, T, 3)
+            
+            # Tracking error: state[:, :, :, :3] - ref_traj
+            # state[..., :3] is (M, K, T, 3)
+            state_error = state[..., :3] - ref_traj  # (M, K, T, 3)
+            
+            # Apply NRMP-style weights: sum_squares(q_s * (state - ref_s))
+            q_s = self.hyperparameters.get("q_s", torch.ones(3, device=self.device))
+            weighted_error = state_error * q_s.view(1, 1, 1, 3)
+            
+            # Sum of squared errors
+            ref_traj_cost = (weighted_error ** 2).sum(dim=-1)  # (M, K, T)
+
         # Collision cost
         collision_cost = torch.zeros_like(control_cost)
         if self.obs_points is not None and self.obs_points.numel() > 0:
@@ -269,6 +347,7 @@ class MPPIHandler:
         w_ref_speed = 0.1
         w_collision = 1.0
         w_term_funnel = 1.0
+        w_ref_traj = self.hyperparameters.get("w_ref_traj", 0.5)
 
         per_step = (
             w_control * control_cost
@@ -279,6 +358,7 @@ class MPPIHandler:
             + w_ref_speed * ref_speed_cost
             + w_collision * collision_cost
             + w_term_funnel * term_pose_cost
+            + w_ref_traj * ref_traj_cost  # Add reference trajectory tracking cost
         )
 
         cost = (per_step + term_bonus) * td
@@ -555,11 +635,45 @@ class MPPIHandler:
             if distance_b is not None:
                 self.min_distance = float(distance_b.min().cpu())
         
-        # Compute goal distance and yaw error
-        state_np = self.state.view(-1).cpu().numpy()
-        goal_np = self.goal[:, 0].cpu().numpy() if self.goal.ndim > 1 else self.goal.cpu().numpy()
-        self.goal_distance = float(np.linalg.norm(state_np[:2] - goal_np[:2]))
-        yaw_error = (state_np[2] - goal_np[2] + np.pi) % (2 * np.pi) - np.pi
+        # Compute goal distance and yaw error (robust to different tensor shapes)
+        def _extract_pose_from_state(s):
+            """Return (3,) numpy array [x,y,yaw] from various torch tensor shapes."""
+            if isinstance(s, torch.Tensor):
+                if s.ndim == 2 and s.shape[1] == 1 and s.shape[0] >= 3:
+                    return s[:3, 0].cpu().numpy()
+                if s.ndim == 2 and s.shape[0] == 1 and s.shape[1] >= 3:
+                    return s[0, :3].cpu().numpy()
+                # fallback
+                v = s.contiguous().view(-1)
+                if v.numel() >= 3:
+                    return v[:3].cpu().numpy()
+                else:
+                    # reshape to flat and pad if necessary
+                    arr = v.cpu().numpy()
+                    if arr.size == 1:
+                        # try squeezing last dims
+                        try:
+                            return s.squeeze().cpu().numpy()[:3]
+                        except Exception:
+                            return np.pad(arr, (0, 3 - arr.size), mode='edge')[:3]
+                    return np.pad(arr, (0, max(0, 3 - arr.size)), mode='edge')[:3]
+            elif isinstance(s, np.ndarray):
+                flat = s.flatten()
+                if flat.size >= 3:
+                    return flat[:3]
+                return np.pad(flat, (0, 3 - flat.size), mode='edge')[:3]
+            else:
+                a = np.asarray(s).flatten()
+                if a.size >= 3:
+                    return a[:3]
+                return np.pad(a, (0, 3 - a.size), mode='edge')[:3]
+
+        state_pose = _extract_pose_from_state(self.state)
+        # goal stored either as (1,3) or (3,) - extract robustly
+        goal_pose = _extract_pose_from_state(self.goal if hasattr(self.goal, 'ndim') else self.goal)
+
+        self.goal_distance = float(np.linalg.norm(state_pose[:2] - goal_pose[:2]))
+        yaw_error = (state_pose[2] - goal_pose[2] + np.pi) % (2 * np.pi) - np.pi
         self.goal_yaw_error = float(abs(yaw_error))
         
         # MPPI controller expects state that can be flattened to 1D

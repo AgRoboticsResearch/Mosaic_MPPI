@@ -107,6 +107,12 @@ def build_stack(robot_cfg_yaml, goal_state, planner_cfg, device="auto"):
     arrival_position_threshold = planner_cfg.get("arrival_position_threshold", 0.2)
     arrival_yaw_threshold = planner_cfg.get("arrival_yaw_threshold", 0.1)
     
+    # Load reference path parameters
+    ref_path_cfg = planner_cfg.get("reference_path", {})
+    ref_path_enabled = ref_path_cfg.get("enabled", False)
+    ref_path_type = ref_path_cfg.get("path_type", "line")
+    ref_path_weight = ref_path_cfg.get("weight", 0.5)
+    
     # Load MPPI parameters from YAML
     mppi_cfg = planner_cfg.get("mppi", {})
     num_samples = mppi_cfg.get("num_samples", 400)
@@ -132,7 +138,18 @@ def build_stack(robot_cfg_yaml, goal_state, planner_cfg, device="auto"):
         mosaic_unit_vertices=mosaic_unit_vertices,
     )
 
-    dune_ckpt = REPO_ROOT / "example/dune_train/model/acker_robot_square_scale/poly_0/model_5000.pth"
+    # Load DUNE checkpoint from planner config or use default
+    # Path is relative to mosaic_mppi/dune directory for portability
+    dune_ckpt_rel = planner_cfg.get("pan", {}).get("dune_checkpoint", "checkpoints/acker_robot_square_scale/poly_0/model_5000.pth")
+    
+    # Resolve checkpoint path relative to mosaic_mppi/dune directory
+    import mosaic_mppi.dune
+    dune_module_dir = Path(mosaic_mppi.dune.__file__).parent
+    dune_ckpt = dune_module_dir / dune_ckpt_rel
+    
+    if not dune_ckpt.exists():
+        raise FileNotFoundError(f"DUNE checkpoint not found: {dune_ckpt}")
+    
     robot_G = robot.G_unit
     robot_h = robot.h_unit
     if robot_G is None or robot_h is None:
@@ -171,7 +188,10 @@ def build_stack(robot_cfg_yaml, goal_state, planner_cfg, device="auto"):
     mppi.set_pan(pan)
     mppi.update_goal(goal_state)
     
-    return robot, mppi
+    # Set reference path weight
+    mppi.hyperparameters["w_ref_traj"] = ref_path_weight
+    
+    return robot, mppi, ref_path_enabled, ref_path_type
 
 
 def main(env_file="env.yaml", save_animation=False, ani_name="mppi_animation"):
@@ -208,9 +228,26 @@ def main(env_file="env.yaml", save_animation=False, ani_name="mppi_animation"):
     print_interval = sim_cfg.get("print_interval", 20)
     animation_end_delay = sim_cfg.get("animation_end_delay", 3)
 
-    robot, mppi = build_stack(robot_cfg, goal_state, planner_cfg, device=device)
+    robot, mppi, ref_path_enabled, ref_path_type = build_stack(robot_cfg, goal_state, planner_cfg, device=device)
+
+    # Set up reference path from initial position to goal
+    if ref_path_enabled:
+        # Get initial robot state
+        initial_state = env.get_robot_state()
+        start_pose = [initial_state[0], initial_state[1], initial_state[2]]
+        goal_pose = [goal_state[0], goal_state[1], goal_state[2]]
+        
+        mppi.set_reference_path(start_pose, goal_pose, curve_style=ref_path_type)
+        print(f"✓ Reference path enabled: {ref_path_type} path from {start_pose[:2]} to {goal_pose[:2]}")
+        
+        # Print reference path info
+        if mppi.ref_path is not None and hasattr(mppi.ref_path, 'path') and mppi.ref_path.path is not None:
+            print(f"  Reference path generated: {len(mppi.ref_path.path)} waypoints")
+    else:
+        print("ℹ Reference path tracking disabled")
 
     total_time = 0.0
+    t_interval = 0.0
     for i in range(max_iterations):
         if env.status == "Arrived":
             print("Arrived at the goal")
@@ -239,6 +276,7 @@ def main(env_file="env.yaml", save_animation=False, ani_name="mppi_animation"):
         t_start = time.perf_counter()
         action, info = mppi.command(state, obs_points)
         t_elapsed = time.perf_counter() - t_start
+        t_interval += t_elapsed
         total_time += t_elapsed
 
         # Check info conditions (like neupan)
@@ -252,19 +290,71 @@ def main(env_file="env.yaml", save_animation=False, ani_name="mppi_animation"):
                 print(f"Average MPPI command time: {total_time / (i+1) * 1000:.2f} ms")
             break
 
-        ref_trajectory = mppi.get_trajectory()
-        all_traj_rollouts = mppi.get_all_trajectory_rollouts()
+        # Get trajectories for visualization
+        opt_trajectory = mppi.get_trajectory()  # Optimal trajectory (best rollout)
+        all_traj_rollouts = mppi.get_all_trajectory_rollouts()  # All sampled rollouts
+        
+        # Get reference trajectory if enabled
+        ref_trajectory = None
+        if mppi.use_ref_path and mppi.ref_path is not None:
+            # Update reference path to track robot's progress
+            # This is crucial - finds the closest point on the path and generates reference from there
+            mppi.ref_path.closest_point(state[:3].cpu().numpy() if isinstance(state, torch.Tensor) else state[:3],
+                                       threshold=mppi.ref_path.close_threshold,
+                                       ind_range=mppi.ref_path.ind_range)
+            
+            # Generate reference trajectory for current state
+            current_state_np = state.cpu().numpy() if isinstance(state, torch.Tensor) else state
+            avg_vel = np.zeros((2, mppi.receding))
+            nom_s, nom_u, ref_s, ref_us = mppi.ref_path.generate_nom_ref_state(
+                current_state_np, avg_vel, float(mppi.ref_speed)
+            )
+            # ref_s is (3, T+1), convert to list of (4, 1) arrays for drawing
+            # Format: [[x], [y], [yaw], [gear=1]] for each point
+            ref_trajectory = []
+            for t in range(ref_s.shape[1]):
+                point = np.array([[ref_s[0, t]], [ref_s[1, t]], [ref_s[2, t]], [1.0]])
+                ref_trajectory.append(point)
+            
+            # Check distance from rollout end poses to reference path
+            if all_traj_rollouts is not None and i % 50 == 0:  # Check every 50 steps
+                # Get end poses of all rollouts: all_traj_rollouts is (K, 3, T)
+                end_poses = all_traj_rollouts[:, :, -1]  # (K, 3) - [x, y, yaw] for each rollout
+                ref_end = ref_s[:, -1:].T  # (1, 3) - reference end pose
+                
+                # Calculate distances
+                pos_errors = np.linalg.norm(end_poses[:, :2] - ref_end[:, :2], axis=1)
+                mean_dist = np.mean(pos_errors)
+                min_dist = np.min(pos_errors)
+                max_dist = np.max(pos_errors)
+                
+                if i == 0 or i % 100 == 0:  # Print occasionally
+                    print(f"  Rollout end distances to ref path: mean={mean_dist:.3f}m, min={min_dist:.3f}m, max={max_dist:.3f}m (path_idx={mppi.ref_path.point_index}/{len(mppi.ref_path.cur_curve)})")
 
+        # Draw visualization (same style as neupan)
         if points_np is not None and points_np.shape[1] > 0:
             env.draw_points(points_np, s=20, c="r", refresh=True)
+        
+        # Draw all rollouts in light cyan (background)
         if all_traj_rollouts is not None:
             for j in range(all_traj_rollouts.shape[0]):
                 env.draw_trajectory(all_traj_rollouts[j].T, "c", linewidth=0.5, alpha=0.15, refresh=True)
+        
+        # Draw optimal trajectory in red (like neupan)
+        if opt_trajectory is not None:
+            env.draw_trajectory(opt_trajectory.T, "r", linewidth=2, refresh=True)
+        
+        # Draw reference trajectory in blue (like neupan)
+        # ref_trajectory is now a list of (4, 1) arrays, matching the format
         if ref_trajectory is not None:
-            env.draw_trajectory(ref_trajectory.T, "g", linewidth=2.0, alpha=1.0, refresh=True)
+            env.draw_trajectory(ref_trajectory, "b", linewidth=2, refresh=True)
 
         cmd = action.reshape(-1).astype(np.float32)
         env.step(cmd)
+        
+        # Draw initial reference path on first iteration (like neupan)
+        if i == 0 and mppi.ref_path is not None and mppi.ref_path.path is not None:
+            env.draw_trajectory(mppi.ref_path.path, traj_type="-k", show_direction=False)
 
         if (i % print_interval) == 0:
             dist = info['goal_distance']
@@ -274,7 +364,8 @@ def main(env_file="env.yaml", save_animation=False, ani_name="mppi_animation"):
             n_obs = points_np.shape[1] if points_np is not None else 0
             min_d = info['min_distance'] if info['min_distance'] is not None else float('inf')
             print(f"Step {i}: pos=({px:.2f}, {py:.2f}) v={v0:.2f} action={action} "
-                  f"dist={dist:.2f} min_d={min_d:.2f} | obs={n_obs} mppi_time={t_elapsed*1000:.1f}ms")
+                  f"dist={dist:.2f} min_d={min_d:.2f} | obs={n_obs} mppi_time={t_interval*1000/print_interval:.1f}ms")
+            t_interval = 0.0
 
         env.render()
 

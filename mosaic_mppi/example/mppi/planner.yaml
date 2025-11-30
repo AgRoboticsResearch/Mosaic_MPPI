@@ -9,6 +9,12 @@ collision_threshold: 0.1  # Min distance to stop (collision warning)
 arrival_position_threshold: 0.2  # Position tolerance for arrival
 arrival_yaw_threshold: 0.1  # Yaw tolerance for arrival
 
+# Reference path tracking
+reference_path:
+  enabled: True              # Enable reference path tracking cost
+  path_type: 'dubins'         # 'line', 'dubins', 'reeds_shepp'
+  weight: 0.01               # Weight for reference trajectory tracking cost
+
 mppi:
   num_samples: 250
   noise_sigma: [0.5, 0.5]
@@ -121,21 +127,7 @@ pan:
   iter_num: 3
   dune_max_num: 50
   nrmp_max_num: 10
-  # dune_checkpoint: [
-  #   # mower
-  #   # 'example/dune_train/model/acker_robot_mower/poly_0/model_5000.pth',
-  #   # 'example/dune_train/model/acker_robot_mower/poly_1/model_5000.pth',
-  #   # single pruner
-  #   # 'example/dune_train/model/acker_robot_single_pruner/poly_0/model_5000.pth',
-  #   # 'example/dune_train/model/acker_robot_single_pruner/poly_1/model_5000.pth'
-  #   # kms sprayer
-  #   # 'example/dune_train/model/acker_robot_kms_sprayer/poly_0/model_5000.pth',
-  #   # 'example/dune_train/model/acker_robot_kms_sprayer/poly_1/model_5000.pth',
-  #   # 'example/dune_train/model/acker_robot_kms_sprayer/poly_2/model_5000.pth',
-  #   # double pruner
-  #   'example/dune_train/model/acker_robot_double_pruner/poly_0/model_5000.pth',
-  #   'example/dune_train/model/acker_robot_double_pruner/poly_1/model_5000.pth',
-  #   'example/dune_train/model/acker_robot_double_pruner/poly_2/model_5000.pth',
-  # ]
-  dune_checkpoint: 'example/dune_train/model/acker_robot_square_scale/poly_0/model_5000.pth'
+  # Checkpoint path relative to mosaic_mppi package root
+  # This allows the package to be moved anywhere without breaking paths
+  dune_checkpoint: 'checkpoints/robot_square/model_5000.pth'
   iter_threshold: 0.1
